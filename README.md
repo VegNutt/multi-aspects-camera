@@ -37,6 +37,24 @@ Tracker 分配並延續 Track ID
 
 目前以 [機械手臂完成前後的 Tracker 選型與評估安排](docs/tracker-selection-plan.md) 為準：預計四、五顆 servo 可能同時造成旋轉、平移、遠近與尺度變化，先完成硬體與影像流程，再用真實手臂資料比較 BoT-SORT + GMC、ByteTrack + 外部補償及 Norfair。現在不要求標註舊影片全部 1503 幀，最終 tracker 尚未定案。
 
+### 最新完成里程碑（3D 機械手臂視覺伺服、馬達運動學補償與 FreeCAD/HAL 整合）
+
+- **模擬平台與雙人機構整合規劃**：[docs/isaac-sim-integration-plan.md](docs/isaac-sim-integration-plan.md)（含 FreeCAD `URDF + STL` 交接區 [`cad_source/`](cad_source/) 與 [`robot_description/`](robot_description/)）
+- **六組 Tracker 正式量化評測報告（馬達正向運動學補償 vs 光流 GMC）**：[evaluation/arm_benchmark_report.md](evaluation/arm_benchmark_report.md)
+- **完整時間軸進度報告**：[docs/progress-report.md](docs/progress-report.md)
+- **專題簡報大綱與口試 Q&A 題庫（含顏色直方圖 vs 深度 Re-ID 解析）**：[docs/presentation.md](docs/presentation.md)
+- **核心執行入口**：
+  - 單一目標鎖定 + 2D 視覺伺服：`python lessons/lesson_08_target_lock_servo.py --source mujoco`
+  - 自動產生 3D 遮擋／晃動測試集與像素級 GT：`python lessons/lesson_09_generate_arm_benchmark.py`
+  - 六組 Tracker 正式 MOTA/IDF1/CPU 耗時評測：`python lessons/lesson_10_evaluate_trackers.py`
+  - 5 秒馬達方向與鏡頭焦距自動校準：`python arm_control/auto_calibrate_servos.py --backend mujoco`
+  - **全功能 3D 遠近伸縮視覺伺服（含 Motor-FK 補償 + 慣性/巡邏/外觀重識別 + RobotArmHAL + 外部 URDF 支援）**：
+    ```bash
+    python lessons/lesson_11_3d_visual_servoing.py --backend mujoco
+    # 載入機構組 FreeCAD 匯出的 URDF：
+    python lessons/lesson_11_3d_visual_servoing.py --backend mujoco --urdf robot_description/so_arm100_sample.urdf
+    ```
+
 ## 目前遇到的問題
 
 ### 1. 攝影機移動會破壞位置預測
