@@ -34,6 +34,28 @@ OpenCV 畫框並輸出影片
 - YOLO：回答「目前這一幀有什麼物體、在哪裡」。
 - ByteTrack：回答「目前的物體和前幾幀哪一個是同一個」。
 
+### 0.1 Ultralytics 是什麼？
+
+`Ultralytics` 是目前程式安裝的 Python 套件／開發框架，不是另一種 detection 或 tracking 演算法。它把模型載入、YOLO inference、結果物件、繪圖，以及 ByteTrack／BoT-SORT 整合成高階 API：
+
+```python
+from ultralytics import YOLO
+
+model = YOLO("yolo26n.pt")
+result = model.track(frame, tracker="bytetrack.yaml")[0]
+```
+
+責任可以分成：
+
+```text
+Ultralytics：提供 Python API 並串起整段流程
+YOLO26：負責 detection
+ByteTrack：負責 association 與 Track ID
+OpenCV：負責讀取、顯示與寫入影像
+```
+
+所以 `model.track()` 看起來只有一行，但裡面同時呼叫了 Detector 與 Tracker。真正的 ByteTrack association 不會直接出現在 lesson 的高階呼叫旁邊。
+
 ---
 
 ## 1. 程式開始前：`yolo26n.pt` 從哪裡來？
@@ -130,7 +152,7 @@ YOLO 的 detection loss 不只一項，因為模型同時要學 box 位置與 cl
 
 ```python
 capture = cv2.VideoCapture(video_path)
-ok, frame = capture.read()
+ret, frame = capture.read()
 ```
 
 ### 2.1 影片不是一張大圖片
@@ -152,12 +174,42 @@ FPS 是每秒 frames 數量。例如 30 FPS 表示平均每約 33.3 ms 出現一
 
 ### 2.3 `VideoCapture.read()` 的輸出
 
+`capture.read()` 一次回傳兩個值，Python 會依位置拆給兩個變數，這種語法稱為 tuple unpacking：
+
+```python
+ret, frame = capture.read()
+```
+
 ```text
-ok：是否成功取得下一張 frame
+ret：布林值，表示是否成功取得下一張 frame
 frame：目前影像的 NumPy array
 ```
 
-影片結束、檔案損壞或解碼失敗時，`ok` 會是 `False`。此時不能把空 frame 繼續送進 YOLO。
+`ret` 通常是 return／return value 的縮寫；OpenCV 文件也常把第一個回傳值寫成 `retval`。它只是一般變數名稱，不是 Python 關鍵字，也可以改名成 `ok` 或 `success`。
+
+Python 版 OpenCV 把 `read()` 的結果包成二元素 tuple：
+
+```python
+(是否成功, 影像資料)
+```
+
+因此 `ret, frame = ...` 分別接住第一個和第二個元素。`ret` 通常是：
+
+- `True`：成功取得 frame，此時才能使用 `frame`。
+- `False`：影片結束、檔案解碼失敗，或 Webcam 讀取失敗；此時 `frame` 通常無效或為 `None`。
+
+`ret=False` 只告訴你「這次沒有讀到有效 frame」，本身不會詳細區分是影片結束、攝影機中斷或解碼錯誤。
+
+所以每次讀取後都要先判斷：
+
+```python
+ret, frame = capture.read()
+
+if not ret:
+    break
+
+# 確定成功後，才能把 frame 送進 YOLO
+```
 
 ### 2.4 Pixel、channel 與 shape
 
@@ -667,6 +719,167 @@ Unconfirmed → Tracked → Lost → Removed
 輸出：目前 frame 的 tracked boxes + track IDs + 更新後狀態
 ```
 
+### 7.11 `model.track()` 的即時追蹤參數
+
+每次把 Webcam frame 送入 YOLO 與 ByteTrack 時會使用：
+
+```python
+result = model.track(
+    frame,
+    persist=True,
+    tracker=TRACKER_CONFIG,
+    conf=DETECTION_CONFIDENCE,
+    imgsz=MODEL_IMAGE_SIZE,
+    verbose=False,
+)[0]
+```
+
+這裡三個參數的用途是：
+
+#### `persist=True`
+
+告訴 Ultralytics：「這次的 frame 是上一個 frame 的延續。」Tracker 因此保留前一幀的追蹤狀態，讓同一物體能延續原本的 Track ID。
+
+它不是把結果存進硬碟，也不是永久保存身分。程式結束後狀態就會消失；若逐幀呼叫時沒有維持 tracker 狀態，ID 也無法可靠地跨 frame 延續。
+
+#### `imgsz=MODEL_IMAGE_SIZE`
+
+設定 YOLO inference 使用的影像大小；目前 `MODEL_IMAGE_SIZE = 640`。Ultralytics 會先將 Webcam frame resize／letterbox 到模型使用的尺寸，推論後再把 box 座標映射回原始 frame。
+
+它不是在設定 Webcam 本身的拍攝解析度：
+
+- 較大的 `imgsz`：通常保留較多小物體細節，但更慢、更耗記憶體。
+- 較小的 `imgsz`：通常較快，但可能漏掉小物體或細節。
+
+#### `verbose=False`
+
+關閉 Ultralytics 每一幀的詳細終端輸出，避免即時 Webcam 執行時一直洗版。它只影響 log 顯示，不會改變 detection 或 tracking 結果。
+
+### 7.12 為什麼 lesson 看不到兩次 association？
+
+因為 lesson 呼叫的是 Ultralytics 的高階 API：
+
+```python
+result = model.track(...)[0]
+```
+
+`model.track()` 回傳以前，套件內部已經完成：
+
+```text
+YOLO 產生 detections
+    ↓
+Ultralytics 將 detections 傳給 BYTETracker.update()
+    ↓
+依 detection confidence 分成 high-score 與 low-score
+    ↓
+第一輪：tracked/lost tracks ↔ high-score detections
+    ↓
+第二輪：第一輪沒配     到的 active tracks ↔ low-score detections
+    ↓
+未配對且符合建立門檻的 high-score detection 才可能建立新 ID
+    ↓
+回傳已經帶有 track_id 的最終 result
+```
+
+目前安裝的 Ultralytics `8.4.192` 搭配預設 `bytetrack.yaml`，關鍵門檻是：
+
+```text
+model.track(conf=0.10)
+    → Detector 最低 confidence 門檻，讓低分框有機會進入 Tracker
+
+track_high_thresh = 0.25
+    → confidence >= 0.25 的 detection 進入第一輪 association
+
+track_low_thresh = 0.10
+    → 0.10 < confidence < 0.25 的 detection 進入第二輪 association
+```
+
+重點是：
+
+> High／low 是依 detection confidence 分組，不是依 `track_id` 分組。
+
+Detection 在 association 前只有 box、class、confidence，還沒有最終 `track_id`。Association 成功後，它才會沿用既有 track 的 ID；配對失敗且高分 detection 符合 `new_track_thresh` 時，才可能建立新 ID。因此你看到畫面上的 ID 改變，是 association 的「結果」，不是分組 association 的「輸入」。
+
+Lesson 5 從 `result.boxes.id` 讀到的已經是兩輪 association 完成後的 ID。若要直接觀察第一輪與第二輪各配到哪些 detection，必須在 `BYTETracker.update()`、`_first_association()`、`_second_association()` 內加入診斷輸出；單看最終 `result` 無法完整還原每一輪配對過程。
+
+### 7.13 `set[int]`、`dict[int, int]` 是什麼語法？
+
+Webcam／影片追蹤程式會用三個容器保存觀察紀錄：
+
+```python
+previous_visible_ids: set[int] = set()
+last_visible_frame: dict[int, int] = {}
+last_class_name: dict[int, str] = {}
+```
+
+冒號右邊的 `set[int]`、`dict[int, int]` 是 type hint（型別標註），用來告訴閱讀者、編輯器和 type checker 這個變數預期保存什麼資料。一般 Python 執行時不會只因為 type hint 就自動阻止錯誤型別。
+
+#### `previous_visible_ids: set[int] = set()`
+
+- `set[int]`：預期是一組整數。
+- `set()`：建立空集合。
+- 集合不保存重複值，適合記錄「上一幀有哪些 Track ID」。
+
+例如上一幀看見 ID 3、8：
+
+```python
+previous_visible_ids = {3, 8}
+```
+
+目前這一幀若只剩 `{8}`，便能用集合差集找出消失的 ID：
+
+```python
+disappeared_ids = previous_visible_ids - current_visible_ids
+# 結果是 {3}
+```
+
+#### `last_visible_frame: dict[int, int] = {}`
+
+- `dict[int, int]`：key 是整數，value 也是整數。
+- `{}`：建立空字典。
+- 本程式用 `Track ID → 最後出現的 frame 編號` 保存資料。
+
+```python
+last_visible_frame = {
+    3: 120,
+    8: 125,
+}
+```
+
+表示 ID 3 最後出現在第 120 幀，ID 8 最後出現在第 125 幀。
+
+實際迴圈中的：
+
+```python
+last_visible_frame[track_id] = processed_frames
+```
+
+意思是「用 `track_id` 當 key，把它最後一次出現的 frame 編號更新成目前的 `processed_frames`」。若該 key 已存在就覆蓋舊值；不存在就新增一筆。
+
+#### `last_class_name: dict[int, str] = {}`
+
+- `dict[int, str]`：key 是整數，value 是字串。
+- 本程式用 `Track ID → 最後一次看到的 class name` 保存資料。
+
+```python
+last_class_name = {
+    3: "person",
+    8: "car",
+}
+```
+
+實際迴圈中的：
+
+```python
+last_class_name[track_id] = class_name
+```
+
+意思是記住該 Track ID 最後一次對應的類別名稱，之後即使它在目前 frame 消失，仍能在 `missing_from_output` 事件中寫出原本的 class。
+
+這兩行只是 lesson 自己的統計／事件紀錄，執行時間在 `model.track()` 回傳之後；它們不會參與 ByteTrack association，也不會決定或修改 Track ID。
+
+三者合起來的用途是：集合負責比較前後兩幀有哪些 ID；兩個字典負責用 Track ID 查回它最後出現的 frame 與 class。
+
 ---
 
 ## 8. Tracks 回到 OpenCV：畫圖與輸出影片
@@ -682,7 +895,40 @@ track ID
 
 繪圖只是視覺化，不會修改 YOLO 或 ByteTrack 的判斷。
 
-### 8.1 `VideoWriter`
+### 8.1 `result.plot()` 與 `writer.write()`
+
+```python
+annotated_frame = result.plot()
+writer.write(annotated_frame)
+```
+
+第一行：
+
+```python
+annotated_frame = result.plot()
+```
+
+Ultralytics 讀取 `result` 內已完成的 boxes、class、confidence 與 Track ID，在原始 frame 的副本上畫框和文字，再回傳一張新的 BGR NumPy image。它只是把現有結果畫出來，不會再次執行 YOLO 或 association。
+
+第二行：
+
+```python
+writer.write(annotated_frame)
+```
+
+OpenCV 將這張已畫好標記的 frame 編碼並追加到輸出影片。每跑一次迴圈就寫入一張，最後才形成完整影片。
+
+```text
+result：結構化追蹤結果
+    ↓ result.plot()
+annotated_frame：已畫框的影像 array
+    ↓ writer.write()
+輸出影片中的一幀
+```
+
+Webcam 即時版不一定要寫檔，因此使用 `cv2.imshow()` 顯示 `annotated_frame`；影片版才用 `writer.write()` 保存。
+
+### 8.2 `VideoWriter`
 
 輸出影片需要固定：
 
@@ -693,11 +939,11 @@ track ID
 
 寫入的 frame 尺寸若和建立 writer 時不同，可能寫入失敗或得到損壞影片。
 
-### 8.2 Resource lifecycle
+### 8.3 Resource lifecycle
 
 `VideoCapture`、`VideoWriter` 與攝影機會持有系統資源。程式結束時需要 `release()`；若使用 GUI window，也要正確關閉。
 
-### 8.3 此時才觀察效能
+### 8.4 此時才觀察效能
 
 - Latency：一個 frame 從輸入到結果花多久。
 - Throughput／FPS：每秒處理多少 frames。
