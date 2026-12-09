@@ -2,6 +2,9 @@
 __pycache__/
 *.pyc
 *.pt
+*.onnx
+*.exe
 inputs/
 outputs/
+configs/servo_calibration.json
 *:Zone.Identifier
