@@ -2,3 +2,9 @@ opencv-python
 pytest
 ultralytics
 lap>=0.5.12
+scipy>=1.10.0
+norfair>=2.2.0
+mujoco>=3.0.0
+robot_descriptions>=1.10.0
+coppeliasim-zmqremoteapi-client>=2.0.0
+pyzmq>=25.0.0
