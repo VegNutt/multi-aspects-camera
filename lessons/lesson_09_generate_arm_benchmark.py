@@ -20,11 +20,17 @@ import math
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import cv2
 import mujoco
 import numpy as np
 from robot_descriptions import so_arm100_mj_description
+
+from arm_control.mujoco_arm_sim import cubemap_texture_xml, ensure_cubemap_ball_dir
 
 
 BENCHMARK_DIR = Path("outputs/arm_benchmark")
@@ -117,13 +123,13 @@ def build_benchmark_xml(
     <texture name="wood_tex" type="2d" file="{wood_tex.resolve().as_posix()}"/>
     <material name="wood_mat" texture="wood_tex" texrepeat="3 3" specular="0.12" shininess="0.2"/>
 
-    <texture name="ball1_tex" type="2d" file="{ball1_tex.resolve().as_posix()}"/>
+    {cubemap_texture_xml("ball1_tex", ball1_tex)}
     <material name="ball1_mat" texture="ball1_tex" specular="0.3" shininess="0.4"/>
 
-    <texture name="ball2_tex" type="2d" file="{ball2_tex.resolve().as_posix()}"/>
+    {cubemap_texture_xml("ball2_tex", ball2_tex)}
     <material name="ball2_mat" texture="ball2_tex" specular="0.3" shininess="0.4"/>
 
-    <texture name="ball3_tex" type="2d" file="{ball3_tex.resolve().as_posix()}"/>
+    {cubemap_texture_xml("ball3_tex", ball3_tex)}
     <material name="ball3_mat" texture="ball3_tex" specular="0.3" shininess="0.4"/>
 
     <material name="arm_shell" rgba="0.95 0.48 0.12 1" specular="0.3" shininess="0.4"/>
@@ -163,10 +169,10 @@ def build_benchmark_xml(
 
     <geom name="lab_floor" type="plane" pos="0 0 -0.75" size="5 5 0.1" material="floor_mat"/>
 
-    <!-- 工作桌與中央遮擋障礙物 (模擬桌上的電源供應器/治具盒，用來測試球滾過後方的遮擋找回 ID 能力！) -->
-    <body name="workbench" pos="0 -0.55 0">
-      <geom name="table_top" type="box" pos="0 0 -0.025" size="0.75 0.70 0.025" material="wood_mat"/>
-      <geom name="obstacle_box" type="box" pos="0.0 -0.05 0.075" size="0.062 0.025 0.075" material="pillar_mat"/>
+    <!-- 工作桌與中央細遮擋柱 (距離鏡頭約 45cm，能完整遮擋後方滾過的球 12~16 幀，又不會像巨牆擋住半個畫面！) -->
+    <body name="workbench" pos="0 -0.75 0">
+      <geom name="table_top" type="box" pos="0 0 -0.025" size="0.85 0.85 0.025" material="wood_mat"/>
+      <geom name="obstacle_box" type="cylinder" pos="0.0 -0.06 0.09" size="0.048 0.09" material="pillar_mat"/>
     </body>
 
     <camera name="observer_cam" pos="0.68 0.20 0.50" xyaxes="{obs_xyaxes}" fovy="54"/>
@@ -200,7 +206,7 @@ def build_benchmark_xml(
                 <geom name="webcam_body" type="box" pos="0 -0.032 0.048" size="0.024 0.012 0.012" rgba="0.1 0.1 0.12 1"/>
                 <geom name="webcam_lens" type="cylinder" pos="0 -0.045 0.048" euler="1.5708 0 0" size="0.008 0.004" rgba="0.1 0.75 0.95 1"/>
 
-                <camera name="arm_camera" pos="0 -0.050 0.048" xyaxes="-1 0 0  0 0 1" fovy="52"/>
+                <camera name="arm_camera" pos="0 -0.050 0.048" xyaxes="-1 0 0  0 0 1" fovy="62"/>
 
                 <body name="Moving_Jaw" pos="-0.0202 -0.0244 0" quat="0 0 1 0">
                   <joint name="Jaw" axis="0 0 1" range="-0.174 1.75"/>
@@ -243,48 +249,42 @@ def _integrate_rolling_quat(quat: np.ndarray, delta_xy: np.ndarray, radius: floa
 def compute_arm_motion(frame_idx: int, t: float) -> tuple[float, float, str]:
     """
     產生三階段機械手臂運動軌跡 (回傳 pan_rad, tilt_offset_rad, phase_label)：
-    - Phase 1 (1..120)  : 平滑巡航掃描
-    - Phase 2 (121..240): 對準中央遮擋區並緩慢擺動，觀察球滾過障礙物後方再穿出
-    - Phase 3 (241..360): 劇烈快速甩頭與微震動 (模擬機械手臂突然快速轉向造成的全局畫面位移！)
+    保持目標完整落在廣角視野內，專注考驗「遮擋柱後方找回 ID」與「鏡頭急甩防掉 ID」！
     """
     if frame_idx <= 120:
-        pan = 0.22 * math.sin(1.3 * t)
-        tilt = 0.08 * math.sin(1.8 * t)
+        pan = 0.11 * math.sin(1.3 * t)
+        tilt = 0.06 + 0.05 * math.sin(1.8 * t)
         phase = "Phase 1: Smooth Arm Scan + Multi-Ball Crossing"
     elif frame_idx <= 240:
-        pan = 0.14 * math.sin(1.0 * t)
-        tilt = -0.04 + 0.06 * math.cos(1.4 * t)
-        phase = "Phase 2: Full Occlusion Behind Obstacle Box"
+        pan = 0.06 * math.sin(1.0 * t)
+        tilt = 0.05 + 0.03 * math.cos(1.4 * t)
+        phase = "Phase 2: Full Occlusion Behind Central Pillar"
     else:
-        # 快速方波式平滑急甩 (Saccade) + 伺服馬達高頻微抖動
         local_t = t - 8.0
-        saccade = 0.28 * math.tanh(4.5 * math.sin(3.4 * local_t))
-        jitter = 0.035 * math.sin(22.0 * local_t)
+        saccade = 0.15 * math.tanh(4.5 * math.sin(3.4 * local_t))
+        jitter = 0.030 * math.sin(22.0 * local_t)
         pan = saccade + jitter
-        tilt = 0.12 * math.tanh(4.0 * math.cos(2.8 * local_t)) + 0.02 * math.cos(19.0 * local_t)
+        tilt = 0.06 + 0.08 * math.tanh(4.0 * math.cos(2.8 * local_t)) + 0.018 * math.cos(19.0 * local_t)
         phase = "Phase 3: Fast Arm Whip-Pan & Servo Shake"
     return pan, tilt, phase
 
 
 def compute_ball_positions(t: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    # 障礙物位於 (0.0, -0.60)，因此 Y < -0.66 且 X 經過 0 附近時會被障礙物完整遮擋！
-    # Ball 1 (黑白足球, 半徑 0.046): 左右大幅橫越障礙物後方 (-0.75m ~ -0.84m)
+    # 遮擋柱位於 (0.0, -0.81)，三顆球皆完整位於視野中央 (-0.70m ~ -1.04m)，不會在螢幕邊緣被切半！
     p1 = np.array([
-        0.30 * math.sin(0.95 * t - 0.6),
-        -0.78 + 0.07 * math.cos(0.7 * t),
-        0.046,
-    ])
-    # Ball 2 (黃藍足球, 半徑 0.048): 反向斜向穿梭障礙物後方與側邊 (-0.68m ~ -0.92m)
-    p2 = np.array([
-        -0.32 * math.sin(0.82 * t + 0.5),
-        -0.82 + 0.10 * math.sin(0.6 * t),
+        0.22 * math.sin(0.85 * t - 0.5),
+        -0.91 + 0.04 * math.cos(0.7 * t),
         0.048,
     ])
-    # Ball 3 (紅白足球, 半徑 0.044): 在障礙物前方近處桌面滾動 (-0.45m ~ -0.53m)，偶爾還會在前景遮擋後方球！
+    p2 = np.array([
+        -0.23 * math.sin(0.72 * t + 0.6),
+        -1.02 + 0.04 * math.sin(0.6 * t),
+        0.050,
+    ])
     p3 = np.array([
-        0.22 * math.cos(1.15 * t),
-        -0.49 + 0.035 * math.sin(1.5 * t),
-        0.044,
+        0.18 * math.cos(0.95 * t),
+        -0.70 + 0.03 * math.sin(1.2 * t),
+        0.046,
     ])
     return p1, p2, p3
 
@@ -292,9 +292,10 @@ def compute_ball_positions(t: float) -> tuple[np.ndarray, np.ndarray, np.ndarray
 def main() -> None:
     BENCHMARK_DIR.mkdir(parents=True, exist_ok=True)
     wood_tex = _draw_workbench_mat_texture(ASSET_DIR / "workbench_mat.png")
-    b1_tex = _draw_pentagon_ball_texture(ASSET_DIR / "bench_ball1.png", (244, 244, 244), (20, 20, 22))
-    b2_tex = _draw_pentagon_ball_texture(ASSET_DIR / "bench_ball2.png", (215, 242, 250), (65, 30, 15))
-    b3_tex = _draw_pentagon_ball_texture(ASSET_DIR / "bench_ball3.png", (232, 238, 250), (20, 25, 95))
+    # 全部採用高辨識度經典足球對比色 (避免紅白球被 COCO 誤判為 stop sign！)
+    b1_tex = ensure_cubemap_ball_dir("cube_ball_white_black", (246, 246, 246), (18, 18, 20))
+    b2_tex = ensure_cubemap_ball_dir("cube_ball_warm_charcoal", (232, 244, 250), (32, 26, 20))
+    b3_tex = ensure_cubemap_ball_dir("cube_ball_cool_slate", (245, 240, 232), (35, 22, 18))
 
     so_arm_dir = Path(so_arm100_mj_description.MJCF_PATH).parent
     xml = build_benchmark_xml(so_arm_dir, wood_tex, b1_tex, b2_tex, b3_tex)

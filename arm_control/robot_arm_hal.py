@@ -108,6 +108,10 @@ class RobotArmHAL(ABC):
         """(選用) 若為 3D 模擬器，回傳第三人稱上帝視角觀察畫面；實機則回傳 None"""
         return None
 
+    def set_scene_modes(self, bouncing: bool, clutter: bool) -> None:
+        """(選用) 模擬器動態切換 3D 彈跳球與桌面雜物模式"""
+        return None
+
     @abstractmethod
     def close(self) -> None:
         """關閉相機與硬體通訊連線"""
@@ -138,10 +142,11 @@ class MuJoCoArmHAL(RobotArmHAL):
         """讓桌面上的球有更明顯的『前後遠近 (-0.42m ~ -0.98m)』滾動，清楚展示手臂向前伸長與向後縮回！"""
         t = self._sim.step_count * self._sim.dt
 
-        # 球 1 (黑白足球)：大幅度遠近 + 左右滾動 (近處 -0.44m 變大 <-> 遠處 -0.96m 變小)
+        # 球 1 (黑白足球)：大幅度遠近 + 左右滾動 (若開啟 bouncing_mode 則加入 Z=4.8~28cm 3D 垂直彈跳！)
         x1 = 0.28 * math.sin(0.65 * t)
-        y1 = -0.70 - 0.26 * math.sin(0.85 * t)
-        pos1 = np.array([x1, y1, 0.048])
+        y1 = -0.70 - 0.24 * math.sin(0.85 * t)
+        z1 = 0.048 + (0.23 * abs(math.sin(2.3 * t)) if self._sim.bouncing_mode else 0.0)
+        pos1 = np.array([x1, y1, z1])
         self._sim._quat_1 = self._sim._integrate_rolling_quat(
             self._sim._quat_1, pos1[:2] - self._sim._prev_pos_1[:2], 0.048
         )
@@ -150,10 +155,11 @@ class MuJoCoArmHAL(RobotArmHAL):
         self._sim.data.mocap_quat[self._sim.mocap_soccer] = self._sim._quat_1
 
         if self._sim.two_targets:
-            # 球 2 (黃藍足球)：反向遠近與左右交錯滾動
+            # 球 2 (黃藍足球)：反向遠近與左右交錯滾動 (+ 可選 3D 垂直彈跳)
             x2 = -0.30 * math.sin(0.52 * t + 1.2)
-            y2 = -0.72 + 0.24 * math.cos(0.75 * t)
-            pos2 = np.array([x2, y2, 0.052])
+            y2 = -0.72 + 0.22 * math.cos(0.75 * t)
+            z2 = 0.052 + (0.21 * abs(math.sin(1.9 * t + 1.0)) if self._sim.bouncing_mode else 0.0)
+            pos2 = np.array([x2, y2, z2])
             self._sim._quat_2 = self._sim._integrate_rolling_quat(
                 self._sim._quat_2, pos2[:2] - self._sim._prev_pos_2[:2], 0.052
             )
@@ -179,6 +185,9 @@ class MuJoCoArmHAL(RobotArmHAL):
 
     def render_observer_frame(self) -> np.ndarray | None:
         return self._sim.render_observer_frame()
+
+    def set_scene_modes(self, bouncing: bool, clutter: bool) -> None:
+        self._sim.set_scene_modes(bouncing=bouncing, clutter=clutter)
 
     def close(self) -> None:
         self._sim.close()

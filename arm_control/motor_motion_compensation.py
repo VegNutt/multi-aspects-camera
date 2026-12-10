@@ -204,11 +204,13 @@ WORLD_BOX_IOU_DISTANCE = "iou"
 def compute_motor_fk_affine_warp(
     tf_prev: MotorFKTransformation,
     tf_curr: MotorFKTransformation,
+    nominal_depth_m: float = 0.65,
 ) -> np.ndarray:
     """
-    完全不碰影像像素！僅透過上一幀與本幀的馬達正向運動學，在畫面取 9 個均勻採樣點，
-    以最小平方法瞬間 (<0.03 ms) 求出從 frame (t-1) 到 frame (t) 的 2x3 仿射變換矩陣 W，
-    可直接餵給 ByteTrack / BoT-SORT 的 `multi_gmc(stracks, W)`！
+    完全不碰影像像素、且完全不依賴水平桌面假設！
+    僅透過上一幀與本幀的馬達正向運動學 (R_prev, p_prev) -> (R_curr, p_curr)，
+    將畫面 9 個採樣點沿上一幀 3D 視線投射至前方工作距離 (nominal_depth_m，即使鏡頭朝天或目標在半空彈跳也無地平線奇異點)，
+    再重投影回本幀相機，於 <0.03 ms 求出 2x3 仿射變換矩陣 W 餵給 ByteTrack `multi_gmc`！
     """
     cx, cy = tf_prev.cx, tf_prev.cy
     dx, dy = cx * 0.45, cy * 0.45
@@ -226,11 +228,23 @@ def compute_motor_fk_affine_warp(
         ],
         dtype=np.float64,
     )
-    # 上一幀像素 -> 固定世界桌面 -> 本幀像素
-    world_pts = tf_prev.rel_to_abs(src_pts)
-    dst_pts = tf_curr.abs_to_rel(world_pts)
+    # 1. 上一幀像素 -> 相機前方 3D 球面/工作距離點 (完全無須假設 z=0.046m 水平地面！)
+    x_norm = (src_pts[:, 0] - tf_prev.cx) / tf_prev.focal_px
+    y_norm = -(src_pts[:, 1] - tf_prev.cy) / tf_prev.focal_px
+    z_norm = -np.ones_like(x_norm)
+    rays_cam = np.stack([x_norm, y_norm, z_norm], axis=1)
+    rays_world = rays_cam @ tf_prev.cam_rot.T
+    rays_world /= np.linalg.norm(rays_world, axis=1, keepdims=True)
+    pts_3d_world = tf_prev.cam_pos + nominal_depth_m * rays_world
 
-    # 解最小平方仿射矩陣: [u_curr, v_curr] = [u_prev, v_prev, 1] @ A^T  (A shape = 2x3)
+    # 2. 重投影至本幀相機像素
+    rel_xyz = (pts_3d_world - tf_curr.cam_pos) @ tf_curr.cam_rot
+    depth = np.maximum(1e-3, -rel_xyz[:, 2])
+    dst_u = tf_curr.cx + tf_curr.focal_px * (rel_xyz[:, 0] / depth)
+    dst_v = tf_curr.cy - tf_curr.focal_px * (rel_xyz[:, 1] / depth)
+    dst_pts = np.column_stack([dst_u, dst_v])
+
+    # 3. 解最小平方仿射矩陣: [u_curr, v_curr] = [u_prev, v_prev, 1] @ A^T  (A shape = 2x3)
     ones = np.ones((len(src_pts), 1), dtype=np.float64)
     design = np.hstack([src_pts, ones])  # (9, 3)
     affine_T, _, _, _ = np.linalg.lstsq(design, dst_pts, rcond=None)  # (3, 2)

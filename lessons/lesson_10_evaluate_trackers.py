@@ -56,7 +56,7 @@ BENCHMARK_DIR = Path("outputs/arm_benchmark")
 RAW_VIDEO_PATH = BENCHMARK_DIR / "arm_benchmark_raw.mp4"
 GT_PATH = BENCHMARK_DIR / "gt.txt"
 JOINTS_CSV_PATH = BENCHMARK_DIR / "joint_states.csv"
-MODEL_PATH = Path("yolo26n.pt")
+MODEL_PATH = Path("yolo11s.pt")
 
 SPORTS_BALL_CLASS_ID = 32
 DETECTION_CONF = 0.15
@@ -426,7 +426,7 @@ def main() -> None:
     print(f"已載入測試影片：{RAW_VIDEO_PATH} (共 {total_frames} 幀)")
 
     gt_by_frame, unique_gt_ids = load_ground_truth(GT_PATH)
-    motor_tfs = load_servo_transformations_from_csv(JOINTS_CSV_PATH)
+    motor_tfs = load_servo_transformations_from_csv(JOINTS_CSV_PATH, fovy_deg=62.0)
     print(f"已載入純馬達角度正向運動學轉換器 (共 {len(motor_tfs)} 幀 Servo 狀態)")
 
     print("正在預先執行 YOLO 偵測 (確保 6 組 Tracker 接收 100% 相同偵測框並分離 CPU 耗時) ...", flush=True)
