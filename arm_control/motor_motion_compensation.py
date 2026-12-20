@@ -251,10 +251,30 @@ def compute_motor_fk_affine_warp(
     return affine_T.T.copy()  # (2, 3)
 
 
+def warp_xyxy_by_motor_fk(
+    xyxy: tuple[float, float, float, float],
+    tf_prev: MotorFKTransformation,
+    tf_curr: MotorFKTransformation,
+    nominal_depth_m: float = 0.65,
+) -> tuple[float, float, float, float]:
+    """利用相鄰兩幀馬達正向運動學，在 <0.03 ms 內預測上一幀目標框在本幀的新像素位置。"""
+    warp = compute_motor_fk_affine_warp(tf_prev, tf_curr, nominal_depth_m=nominal_depth_m)
+    x1, y1, x2, y2 = xyxy
+    corners = np.array(
+        [[x1, y1, 1.0], [x2, y1, 1.0], [x1, y2, 1.0], [x2, y2, 1.0]],
+        dtype=np.float64,
+    )
+    warped = corners @ warp.T  # (4, 2)
+    wx1, wy1 = float(np.min(warped[:, 0])), float(np.min(warped[:, 1]))
+    wx2, wy2 = float(np.max(warped[:, 0])), float(np.max(warped[:, 1]))
+    return (wx1, wy1, wx2, wy2)
+
+
 class MotorCompensatedByteTracker(BOTSORT):
     """
     結合馬達正向運動學補償的零光流高速追蹤器 (XYWH Kalman + 2階段 ByteTrack 配對 + Motor FK Warp)：
     完全關閉耗時的影像光流 (gmc_method='none') 與 Re-ID，改用 Servo 角度在 0.03ms 內算出的 `2x3` Warp 矩陣修正所有 Track！
+    支援依鎖定框尺度動態調整等效工作深度 (nominal_depth_m)，改善近距離退縮時的平移視差補償。
     """
 
     def __init__(self, args: Any) -> None:
@@ -268,10 +288,17 @@ class MotorCompensatedByteTracker(BOTSORT):
         super().__init__(IterableSimpleNamespace(**args_dict))
         self._prev_tf: MotorFKTransformation | None = None
         self._curr_tf: MotorFKTransformation | None = None
+        self._nominal_depth_m: float = 0.65
 
-    def set_frame_transform(self, tf_curr: MotorFKTransformation) -> None:
+    def set_frame_transform(
+        self,
+        tf_curr: MotorFKTransformation,
+        nominal_depth_m: float | None = None,
+    ) -> None:
         self._prev_tf = self._curr_tf
         self._curr_tf = tf_curr
+        if nominal_depth_m is not None:
+            self._nominal_depth_m = float(np.clip(nominal_depth_m, 0.18, 1.50))
 
     def _pre_first_associate(
         self,
@@ -281,7 +308,11 @@ class MotorCompensatedByteTracker(BOTSORT):
         results_high: Any,
     ) -> None:
         if self._prev_tf is not None and self._curr_tf is not None:
-            warp = compute_motor_fk_affine_warp(self._prev_tf, self._curr_tf)
+            warp = compute_motor_fk_affine_warp(
+                self._prev_tf,
+                self._curr_tf,
+                nominal_depth_m=self._nominal_depth_m,
+            )
             multi_gmc(strack_pool, warp)
             multi_gmc(unconfirmed, warp)
 

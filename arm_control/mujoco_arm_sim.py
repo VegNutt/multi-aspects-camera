@@ -227,8 +227,8 @@ def build_workbench_scene_xml(so_arm_dir: Path, soccer_tex: Path, basket_tex: Pa
                 <geom name="webcam_body" type="box" pos="0 -0.032 0.048" size="0.024 0.012 0.012" rgba="0.1 0.1 0.12 1"/>
                 <geom name="webcam_lens" type="cylinder" pos="0 -0.045 0.048" euler="1.5708 0 0" size="0.008 0.004" rgba="0.1 0.75 0.95 1"/>
 
-                <!-- 手臂末端 Eye-in-Hand 虛擬相機 (沿夾爪正前方 -Y 拍攝桌面) -->
-                <camera name="arm_camera" pos="0 -0.050 0.048" xyaxes="-1 0 0  0 0 1" fovy="52"/>
+                <!-- 手臂末端 Eye-in-Hand 虛擬相機 (沿夾爪正前方 -Y 拍攝桌面，62° 廣角防近距切邊) -->
+                <camera name="arm_camera" pos="0 -0.050 0.048" xyaxes="-1 0 0  0 0 1" fovy="62"/>
 
                 <body name="Moving_Jaw" pos="-0.0202 -0.0244 0" quat="0 0 1 0">
                   <joint name="Jaw" axis="0 0 1" range="-0.174 1.75"/>
