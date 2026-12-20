@@ -40,6 +40,7 @@ from arm_control.motor_motion_compensation import (
     MotorCompensatedByteTracker,
     MotorFKTransformation,
     so_arm100_camera_fk,
+    warp_xyxy_by_motor_fk,
 )
 from arm_control.robot_arm_hal import ArmJointState, create_arm_hal
 from arm_control.target_recovery_reid import SmartTargetLockManager
@@ -62,8 +63,16 @@ class LiveSwitchableTracker:
 
     def __init__(self, initial_mode: int = 2) -> None:
         self.mode = initial_mode
-        self._bt_cfg = IterableSimpleNamespace(**YAML.load("configs/bytetrack_buffer30.yaml"))
-        self._bs_cfg = IterableSimpleNamespace(**YAML.load("configs/botsort_gmc_buffer30.yaml"))
+        bt_dict = dict(YAML.load("configs/bytetrack_buffer30.yaml"))
+        # 即時互動場景中球會貼近鏡頭高速掠過：略放寬 IoU 配對門檻 (0.80->0.90) 並延長記憶 (30->60 幀) 防止近距高速斷 ID
+        bt_dict["match_thresh"] = 0.90
+        bt_dict["track_buffer"] = 60
+        self._bt_cfg = IterableSimpleNamespace(**bt_dict)
+
+        bs_dict = dict(YAML.load("configs/botsort_gmc_buffer30.yaml"))
+        bs_dict["match_thresh"] = 0.90
+        bs_dict["track_buffer"] = 60
+        self._bs_cfg = IterableSimpleNamespace(**bs_dict)
         self._impl: Any = None
         self.set_mode(initial_mode)
 
@@ -95,6 +104,7 @@ class LiveSwitchableTracker:
         yolo_res: Any,
         frame_bgr: np.ndarray,
         motor_tf: MotorFKTransformation,
+        nominal_depth_m: float | None = None,
     ) -> tuple[list[DetectedBox], float]:
         boxes_np = yolo_res.boxes.cpu().numpy()
         names = yolo_res.names
@@ -104,7 +114,7 @@ class LiveSwitchableTracker:
 
         if self.mode in (1, 2, 3):
             if self.mode == 2:
-                self._impl.set_frame_transform(motor_tf)
+                self._impl.set_frame_transform(motor_tf, nominal_depth_m=nominal_depth_m)
             raw_tracks = self._impl.update(boxes_np, img=frame_bgr)
             for r in raw_tracks:
                 cid = int(r[6])
@@ -161,15 +171,21 @@ class PanTiltReach3DController:
         target_box_px: float = 88.0,
         pan_sign: float = -1.0,
         tilt_sign: float = -1.0,
-        kp_pan: float = 0.09,
+        kp_pan: float = 0.11,
         kd_pan: float = 0.025,
-        kp_tilt: float = 0.07,
+        kp_tilt: float = 0.09,
         kd_tilt: float = 0.02,
-        kp_reach: float = 0.045,
+        kp_reach: float = 0.065,
         kd_reach: float = 0.015,
         deadzone_xy: float = 0.04,
         deadzone_z: float = 0.06,
+        max_step_pan: float = 0.09,
+        max_step_tilt: float = 0.075,
+        max_step_reach: float = 0.055,
     ) -> None:
+        self.max_step_pan = max_step_pan
+        self.max_step_tilt = max_step_tilt
+        self.max_step_reach = max_step_reach
         self.target_box_px = target_box_px
         self.pan_sign = pan_sign
         self.tilt_sign = tilt_sign
@@ -214,9 +230,10 @@ class PanTiltReach3DController:
         dx, dy, dz = eff_x - self.prev_ex, eff_y - self.prev_ey, eff_z - self.prev_ez
         self.prev_ex, self.prev_ey, self.prev_ez = eff_x, eff_y, eff_z
 
-        d_pan = float(np.clip(self.pan_sign * (self.kp_pan * eff_x + self.kd_pan * dx), -0.06, 0.06))
-        d_tilt = float(np.clip(self.tilt_sign * (self.kp_tilt * eff_y + self.kd_tilt * dy), -0.05, 0.05))
-        d_reach = float(np.clip(self.kp_reach * eff_z + self.kd_reach * dz, -0.035, 0.035))
+        mp, mt, mr = self.max_step_pan, self.max_step_tilt, self.max_step_reach
+        d_pan = float(np.clip(self.pan_sign * (self.kp_pan * eff_x + self.kd_pan * dx), -mp, mp))
+        d_tilt = float(np.clip(self.tilt_sign * (self.kp_tilt * eff_y + self.kd_tilt * dy), -mt, mt))
+        d_reach = float(np.clip(self.kp_reach * eff_z + self.kd_reach * dz, -mr, mr))
 
         return err_x, err_y, err_z, box_size_px, d_pan, d_tilt, d_reach
 
@@ -261,6 +278,19 @@ def draw_3d_servo_hud(
         cv2.putText(canvas, tag, (x1, max(20, y1 - 7)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, color, 2 if is_target else 1, cv2.LINE_AA)
 
     if locked_box is not None:
+        if lock_mgr.is_visual_fallback:
+            fx1, fy1, fx2, fy2 = map(int, locked_box.xyxy)
+            cv2.rectangle(canvas, (fx1, fy1), (fx2, fy2), (0, 165, 255), 3)
+            cv2.putText(
+                canvas,
+                f"[FALLBACK] ID:{locked_box.track_id} NCC:{locked_box.confidence:.2f}",
+                (fx1, max(20, fy1 - 7)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.52,
+                (0, 165, 255),
+                2,
+                cv2.LINE_AA,
+            )
         tx, ty = map(int, locked_box.center)
         cv2.circle(canvas, (tx, ty), 5, (0, 0, 255), -1)
         cv2.arrowedLine(canvas, (cx0, cy0), (tx, ty), (0, 170, 255), 2, tipLength=0.15)
@@ -313,7 +343,7 @@ def main() -> None:
     parser.add_argument("--serial-port", type=str, default=None)
     parser.add_argument("--baudrate", type=int, default=115200)
     parser.add_argument("--model", type=str, default="yolo11s.pt")
-    parser.add_argument("--conf", type=float, default=0.15)
+    parser.add_argument("--conf", type=float, default=0.10)
     parser.add_argument("--classes", type=int, nargs="*", default=[32], help="預設追蹤 sports ball (32)；若用 Webcam 可傳 --classes 不加參數追全部")
     parser.add_argument("--all-classes", action="store_true", help="不限制類別 (Webcam 拿手機/水瓶測試時使用)")
     parser.add_argument("--target-px", type=float, default=88.0)
@@ -321,13 +351,13 @@ def main() -> None:
     parser.add_argument("--manual-only", action="store_true")
     args = parser.parse_args()
 
-    pan_sign, tilt_sign, fovy_deg = -1.0, -1.0, 52.0
+    pan_sign, tilt_sign, fovy_deg = -1.0, -1.0, 62.0
     calib_file = Path(args.calibration)
     if calib_file.exists():
         calib = json.loads(calib_file.read_text(encoding="utf-8"))
         pan_sign = float(calib.get("pan_sign", -1.0))
         tilt_sign = float(calib.get("tilt_sign", -1.0))
-        fovy_deg = float(calib.get("estimated_fovy_deg", 52.0))
+        fovy_deg = float(calib.get("estimated_fovy_deg", 62.0))
 
     urdf_chain = URDFKinematicsChain(args.urdf) if args.urdf else None
 
@@ -356,6 +386,7 @@ def main() -> None:
     pan_rad = 0.0
     tilt_rad = 0.0
     reach_val = 0.0
+    prev_motor_tf: MotorFKTransformation | None = None
     pending_click: list[tuple[int, int]] = []
 
     def on_mouse(event: int, x: int, y: int, _flags: int, _param: Any) -> None:
@@ -397,6 +428,21 @@ def main() -> None:
                 )
             motor_tf = MotorFKTransformation(cam_pos, cam_rot, width=w, height=h, fovy_deg=fovy_deg)
 
+            # 依上一幀鎖定框像素大小動態估算等效工作深度 (改善近距退縮平移視差)
+            est_depth_m = 0.65
+            predicted_xyxy: tuple[float, float, float, float] | None = None
+            if lock_mgr.last_known_box is not None:
+                last_px = math.sqrt(max(1.0, lock_mgr.last_known_box.area))
+                est_depth_m = float(np.clip(motor_tf.focal_px * 0.10 / max(24.0, last_px), 0.20, 1.20))
+                if prev_motor_tf is not None:
+                    predicted_xyxy = warp_xyxy_by_motor_fk(
+                        lock_mgr.last_known_box.xyxy,
+                        prev_motor_tf,
+                        motor_tf,
+                        nominal_depth_m=est_depth_m,
+                    )
+            prev_motor_tf = motor_tf
+
             pred_kwargs: dict[str, Any] = {
                 "conf": args.conf,
                 "imgsz": 640,
@@ -407,7 +453,7 @@ def main() -> None:
                 pred_kwargs["device"] = "cpu"
             yolo_res = detector.predict(frame, **pred_kwargs)[0]
 
-            detections, tracker_ms = tracker.update(yolo_res, frame, motor_tf)
+            detections, tracker_ms = tracker.update(yolo_res, frame, motor_tf, nominal_depth_m=est_depth_m)
 
             while pending_click:
                 px, py = pending_click.pop(0)
@@ -415,7 +461,7 @@ def main() -> None:
                     ctrl_3d.reset()
                     print(f"[手動鎖定] Track ID = {lock_mgr.locked_id}")
 
-            state, locked_box = lock_mgr.update(detections, frame)
+            state, locked_box = lock_mgr.update(detections, frame, predicted_xyxy=predicted_xyxy)
 
             if state == "LOCKED" and locked_box is not None:
                 ex, ey, ez, box_px, d_pan, d_tilt, d_reach = ctrl_3d.compute(locked_box, w, h)
@@ -432,7 +478,8 @@ def main() -> None:
                 )
                 pan_rad = float(np.clip(pan_rad + d_pan, -1.85, 1.85))
                 tilt_rad = float(np.clip(tilt_rad + d_tilt, -0.85, 0.85))
-                reach_val *= 0.96
+                if state == "PATROL":
+                    reach_val *= 0.96
                 joint_state = ArmJointState.from_pan_tilt_reach(pan_rad, tilt_rad, reach_val)
                 arm.set_joint_state(joint_state)
             else:
@@ -473,7 +520,7 @@ def main() -> None:
                 arm.set_joint_state(joint_state)
                 print("[防震測試] 已施加瞬間手臂急甩干擾！")
             elif key == ord("m"):
-                alt = "yolo26n.onnx" if current_model_path.endswith(".pt") else "yolo26n.pt"
+                alt = "yolo26n.onnx" if current_model_path.endswith(".pt") else args.model
                 if Path(alt).exists():
                     current_model_path = alt
                     use_cpu_device = current_model_path.endswith(".onnx")
