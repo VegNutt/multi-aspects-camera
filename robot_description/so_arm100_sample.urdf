@@ -1,0 +1,58 @@
+<?xml version="1.0"?>
+<!-- SO-ARM100 等效標準 URDF 範例檔 (與 FreeCAD URDF Exporter 輸出結構完全相容，用來驗證通用解析器精準度) -->
+<robot name="so_arm100_urdf_template">
+  <link name="base_link"/>
+  <link name="rotation_pitch_link"/>
+  <link name="upper_arm_link"/>
+  <link name="lower_arm_link"/>
+  <link name="wrist_pitch_link"/>
+  <link name="fixed_jaw_link"/>
+  <link name="arm_camera_link"/>
+
+  <joint name="Rotation" type="revolute">
+    <parent link="base_link"/>
+    <child link="rotation_pitch_link"/>
+    <origin xyz="0.0 -0.0452 0.0165" rpy="1.57079632679 0.0 0.0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.92" upper="1.92" effort="3.5" velocity="3.0"/>
+  </joint>
+
+  <joint name="Pitch" type="revolute">
+    <parent link="rotation_pitch_link"/>
+    <child link="upper_arm_link"/>
+    <origin xyz="0.0 0.1025 0.0306" rpy="1.57079 0.0 0.0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-3.32" upper="0.174" effort="3.5" velocity="3.0"/>
+  </joint>
+
+  <joint name="Elbow" type="revolute">
+    <parent link="upper_arm_link"/>
+    <child link="lower_arm_link"/>
+    <origin xyz="0.0 0.11257 0.028" rpy="-1.57079 0.0 0.0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-0.174" upper="3.14" effort="3.5" velocity="3.0"/>
+  </joint>
+
+  <joint name="Wrist_Pitch" type="revolute">
+    <parent link="lower_arm_link"/>
+    <child link="wrist_pitch_link"/>
+    <origin xyz="0.0 0.0052 0.1349" rpy="-1.57079 0.0 0.0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-1.66" upper="1.66" effort="3.5" velocity="3.0"/>
+  </joint>
+
+  <joint name="Wrist_Roll" type="revolute">
+    <parent link="wrist_pitch_link"/>
+    <child link="fixed_jaw_link"/>
+    <origin xyz="0.0 -0.0601 0.0" rpy="0.0 1.57079 0.0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.79" upper="2.79" effort="3.5" velocity="3.0"/>
+  </joint>
+
+  <!-- 末端手眼相機固定支架 (對應 xyaxes="-1 0 0  0 0 1" => Rz(pi) @ Rx(pi/2) => rpy="1.57079632679 0 3.14159265359") -->
+  <joint name="camera_mount_fixed" type="fixed">
+    <parent link="fixed_jaw_link"/>
+    <child link="arm_camera_link"/>
+    <origin xyz="0.0 -0.050 0.048" rpy="1.57079632679 0.0 3.14159265359"/>
+  </joint>
+</robot>
