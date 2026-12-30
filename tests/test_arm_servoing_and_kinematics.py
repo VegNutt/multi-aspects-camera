@@ -123,3 +123,25 @@ def test_3d_reach_decoupling_and_serial_json_packet() -> None:
     small_far_box = DetectedBox(1, 32, "sports ball", 0.9, (300.0, 220.0, 345.0, 265.0))  # 45px < 90px
     _, _, ez, _, _, _, d_reach = ctrl3d.compute(small_far_box, 640, 480)
     assert ez > 0.0 and d_reach > 0.0
+
+
+def test_smart_target_rejects_same_id_hijack_and_preserves_frozen_anchor() -> None:
+    mgr = SmartTargetLockManager(auto_lock=True, coasting_frames=3, reid_similarity_thresh=0.80)
+    frame_red = np.full((480, 640, 3), (120, 160, 190), dtype=np.uint8)
+    frame_red[200:280, 280:360] = (20, 30, 230)  # Red ball
+    det_red = DetectedBox(1, 32, "sports ball", 0.92, (280.0, 200.0, 360.0, 280.0))
+
+    st0, _ = mgr.update([det_red], frame_red)
+    assert st0 == "LOCKED" and mgr.locked_id == 1
+    anchor_copy = mgr.anchor_fingerprint.copy()
+
+    # Simulate ByteTrack IoU hijack: same track_id=1 suddenly put onto a Blue ball!
+    frame_hijack = np.full((480, 640, 3), (120, 160, 190), dtype=np.uint8)
+    frame_hijack[200:280, 280:360] = (235, 45, 20)  # Blue ball wearing ID=1!
+    det_hijacked = DetectedBox(1, 32, "sports ball", 0.90, (280.0, 200.0, 360.0, 280.0))
+
+    st1, box1 = mgr.update([det_hijacked], frame_hijack)
+    # Must immediately intercept the hijack, refuse to follow the blue ball, and keep frozen anchor uncorrupted!
+    assert st1 == "COASTING" and box1 is None
+    assert 1 in mgr._known_other_ids
+    assert np.allclose(mgr.anchor_fingerprint, anchor_copy)
